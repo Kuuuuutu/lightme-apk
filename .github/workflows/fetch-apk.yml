@@ -1,0 +1,83 @@
+name: Fetch Lightme APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download official-signed package from APKPure CDN
+        shell: bash
+        run: |
+          set -u
+          PKG=com.lightme.lightmeter
+          OUT=lightme-download.bin
+          rm -f "$OUT" source.txt SHA256.txt
+
+          urls=(
+            "https://d.apkpure.net/b/APK/$PKG?version=latest"
+            "https://d.apkpure.net/b/XAPK/$PKG?version=latest"
+            "https://download.apkpure.net/b/APK/$PKG?version=latest"
+            "https://d.apkpure.com/b/APK/$PKG?version=latest"
+          )
+
+          # If direct CDN links are blocked, parse the download page for a fresh link.
+          page="https://apkpure.net/lightme-lightmeter/$PKG/download"
+          extra=$(curl -fsSL --max-time 60 -A "Mozilla/5.0" "$page" 2>/dev/null \
+                  | grep -oE 'https://(d|download)\.apkpure\.(net|com)/b/(APK|XAPK)/[^"< ]+' \
+                  | head -5 || true)
+          if [ -n "$extra" ]; then
+            while IFS= read -r line; do urls+=("$line"); done <<< "$extra"
+          fi
+
+          for u in "${urls[@]}"; do
+            echo "::group::trying $u"
+            if curl -fL --retry 2 --retry-delay 2 --max-time 180 \
+                 -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" "$u" -o /tmp/candidate; then
+              size=$(stat -c%s /tmp/candidate)
+              magic=$(head -c 2 /tmp/candidate)
+              echo "size=$size magic=$magic"
+              # APK and XAPK are both ZIP containers, must start with PK.
+              if [ "$size" -gt 500000 ] && [ "$magic" = "PK" ]; then
+                cp /tmp/candidate "$OUT"
+                echo "$u" > source.txt
+                echo "::endgroup::"
+                echo "SUCCESS: $u ($size bytes)"
+                break
+              fi
+            fi
+            echo "::endgroup::"
+          done
+
+          if [ ! -f "$OUT" ]; then
+            echo "::error::All sources failed. Copy the log back so the source list can be adjusted."
+            exit 1
+          fi
+          sha256sum "$OUT" > SHA256.txt
+          file "$OUT" || true
+          cat SHA256.txt
+          cat source.txt
+
+      - name: Publish as Release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          gh release create apk-1 lightme-download.bin SHA256.txt source.txt \
+            --title "Lightme APK" --notes "Fetched from APKPure CDN (Play-signed original)" \
+          || gh release upload apk-1 lightme-download.bin SHA256.txt source.txt --clobber
+
+      - name: Also commit into repository
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add lightme-download.bin SHA256.txt source.txt
+          git commit -m "Add Lightme APK" || echo "nothing to commit"
+          git push
