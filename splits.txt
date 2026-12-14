@@ -1,0 +1,6 @@
+com.lightme.lightmeter.apk
+config.arm64_v8a.apk
+config.en.apk
+config.fr.apk
+config.hdpi.apk
+manifest.json
