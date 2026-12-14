@@ -1,0 +1,86 @@
+name: Fetch Lightme XAPK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download full XAPK (base APK + config splits)
+        shell: bash
+        run: |
+          set -u
+          PKG=com.lightme.lightmeter
+          OUT=lightme-full.xapk
+          rm -f "$OUT" SHA256-xapk.txt source-xapk.txt splits.txt
+
+          urls=(
+            "https://d.apkpure.net/b/XAPK/$PKG?version=latest"
+            "https://download.apkpure.net/b/XAPK/$PKG?version=latest"
+            "https://d.apkpure.com/b/XAPK/$PKG?version=latest"
+          )
+
+          page="https://apkpure.net/lightme-lightmeter/$PKG/download"
+          extra=$(curl -fsSL --max-time 60 -A "Mozilla/5.0" "$page" 2>/dev/null \
+                  | grep -oE 'https://(d|download)\.apkpure\.(net|com)/b/XAPK/[^"< ]+' \
+                  | head -5 || true)
+          if [ -n "$extra" ]; then
+            while IFS= read -r line; do urls+=("$line"); done <<< "$extra"
+          fi
+
+          for u in "${urls[@]}"; do
+            echo "::group::trying $u"
+            if curl -fL --retry 2 --retry-delay 2 --max-time 180 \
+                 -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" "$u" -o /tmp/candidate; then
+              size=$(stat -c%s /tmp/candidate)
+              magic=$(head -c 2 /tmp/candidate)
+              inner=$(unzip -Z1 /tmp/candidate 2>/dev/null || true)
+              apks=$(printf '%s\n' "$inner" | grep -cE '\.apk$' || true)
+              hasmanifest=$(printf '%s\n' "$inner" | grep -c '^manifest.json$' || true)
+              echo "size=$size magic=$magic inner_apks=$apks manifest=$hasmanifest"
+              if [ "$magic" = "PK" ] && [ "$size" -gt 1000000 ] \
+                 && { [ "$apks" -ge 2 ] || [ "$hasmanifest" -ge 1 ]; }; then
+                cp /tmp/candidate "$OUT"
+                printf '%s\n' "$inner" > splits.txt
+                echo "$u" > source-xapk.txt
+                echo "::endgroup::"
+                echo "SUCCESS: $u ($size bytes)"
+                break
+              fi
+            fi
+            echo "::endgroup::"
+          done
+
+          if [ ! -f "$OUT" ]; then
+            echo "::error::No complete XAPK obtained. Send the log back."
+            exit 1
+          fi
+          sha256sum "$OUT" > SHA256-xapk.txt
+          cat SHA256-xapk.txt
+          cat source-xapk.txt
+          echo "--- contents ---"
+          head -30 splits.txt
+
+      - name: Publish as Release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          gh release upload apk-1 lightme-full.xapk SHA256-xapk.txt source-xapk.txt splits.txt --clobber \
+          || gh release create apk-1 lightme-full.xapk SHA256-xapk.txt source-xapk.txt splits.txt \
+               --title "Lightme APK" --notes "Full XAPK: base + config splits"
+
+      - name: Also commit into repository
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add lightme-full.xapk SHA256-xapk.txt source-xapk.txt splits.txt
+          git commit -m "Add full Lightme XAPK" || echo "nothing to commit"
+          git push
